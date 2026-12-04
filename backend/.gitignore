@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Environment files and secrets
+.env
+.env*
+!.env.example
+*.pem
+*.key
+*.cert
+
+# Logs and debug
+npm-debug.log*
+yarn-debug.log*
+*.log
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/

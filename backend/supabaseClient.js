@@ -1,13 +1,26 @@
 const { createClient } = require('@supabase/supabase-js');
-require('dotenv').config();
+const { isProduction } = require('./config/env');
 
-const supabaseUrl = process.env.SUPABASE_URL || 'https://lohcbdstvuqwcttzkzqf.supabase.co';
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = isProduction()
+  ? process.env.SUPABASE_SERVICE_ROLE_KEY
+  : (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY);
 
 if (!supabaseUrl || !supabaseKey) {
-  console.warn('⚠️ Supabase credentials missing from environment variables');
+  const msg = 'Supabase credentials (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY) missing from environment variables.';
+  if (isProduction()) {
+    throw new Error(`FATAL: ${msg}`);
+  }
+  console.warn(`⚠️  ${msg}`);
 }
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+const supabase = supabaseUrl && supabaseKey
+  ? createClient(supabaseUrl, supabaseKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    })
+  : null;
 
 module.exports = supabase;

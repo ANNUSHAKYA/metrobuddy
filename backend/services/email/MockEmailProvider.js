@@ -6,7 +6,7 @@ const EmailProvider = require('./EmailProvider');
 const otpStore = new Map();
 
 // Clean expired entries every 2 minutes
-setInterval(() => {
+const mockEmailCleanup = setInterval(() => {
   const now = Date.now();
   for (const [email, entry] of otpStore) {
     if (now > entry.expiresAt) {
@@ -14,6 +14,7 @@ setInterval(() => {
     }
   }
 }, 120_000);
+if (mockEmailCleanup.unref) mockEmailCleanup.unref();
 
 class MockEmailProvider extends EmailProvider {
   constructor() {

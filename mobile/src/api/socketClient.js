@@ -1,16 +1,20 @@
 import { io } from 'socket.io-client';
-import { getBaseHost } from './client';
+import { getBaseHost, isApiConfigured } from '../config/apiConfig';
 import { useAuthStore } from '../store/useAuthStore';
 
 let socket = null;
 
 export function getSocket() {
   const token = useAuthStore.getState().token;
-  if (!token) return null;
+  if (!token || !isApiConfigured()) return null;
 
   if (!socket || !socket.connected) {
     const host = getBaseHost();
-    console.log(`🔌 [SocketClient] Connecting to ${host}...`);
+    if (!host) return null;
+
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.log(`🔌 [SocketClient] Connecting to ${host}...`);
+    }
 
     socket = io(host, {
       auth: { token },
@@ -18,18 +22,23 @@ export function getSocket() {
       reconnection: true,
       reconnectionAttempts: 10,
       reconnectionDelay: 1000,
+      timeout: 15000,
     });
 
     socket.on('connect', () => {
-      console.log(`⚡ [SocketClient] Connected to WebSocket server! Socket ID: ${socket.id}`);
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.log(`⚡ [SocketClient] Connected to WebSocket server! Socket ID: ${socket.id}`);
+      }
     });
 
     socket.on('connect_error', (err) => {
-      console.warn(`⚠️ [SocketClient] Connection error:`, err.message);
+      console.warn('⚠️ [SocketClient] Connection error:', err.message);
     });
 
     socket.on('disconnect', (reason) => {
-      console.log(`🔌 [SocketClient] Disconnected:`, reason);
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.log('🔌 [SocketClient] Disconnected:', reason);
+      }
     });
   }
 

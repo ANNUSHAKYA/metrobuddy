@@ -1,11 +1,14 @@
-import React, { useState, useMemo } from 'react';
+xxx
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, Alert, Modal, FlatList,
   SafeAreaView, StyleSheet, StatusBar, KeyboardAvoidingView, Platform,
-  useWindowDimensions, Animated,
+  useWindowDimensions, Animated, ActivityIndicator,
 } from 'react-native';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import client from '../../api/client';
+import analytics from '../../services/analyticsService';
+import { betaService } from '../../services/betaService';
 
 const TEAL = '#008080';
 const BEIGE = '#F5F5DC';
@@ -58,6 +61,16 @@ export default function LoginScreen({ navigation }) {
   const [loading, setLoading] = useState(false);
   const [validationError, setValidationError] = useState('');
 
+  // ─── Beta Invite State ───
+  const [inviteModalVisible, setInviteModalVisible] = useState(false);
+  const [inviteCodeInput, setInviteCodeInput] = useState('');
+  const [inviteVerifying, setInviteVerifying] = useState(false);
+  const [inviteResult, setInviteResult] = useState(null);
+
+  useEffect(() => {
+    analytics.trackAppOpen();
+  }, []);
+
   const { width } = useWindowDimensions();
   const isTablet = width >= 480;
   const isDesktop = width >= 768;
@@ -81,6 +94,24 @@ export default function LoginScreen({ navigation }) {
     const parsed = parsePhoneNumberFromString(fullNumber, country.code);
     if (!parsed || !parsed.isValid()) return null;
     return parsed.format('E.164');
+  };
+
+  // ─── Beta Code Verification ───
+  const handleVerifyBetaCode = async () => {
+    if (!inviteCodeInput.trim()) {
+      setInviteResult({ error: 'Please enter an invite code' });
+      return;
+    }
+    setInviteVerifying(true);
+    setInviteResult(null);
+    try {
+      const res = await betaService.verifyBetaCode(inviteCodeInput.trim());
+      setInviteResult({ success: true, message: res.message, cohort: res.cohort });
+    } catch (err) {
+      setInviteResult({ error: err.error || 'Invalid invite code' });
+    } finally {
+      setInviteVerifying(false);
+    }
   };
 
   // ─── Submit handler ───
@@ -113,6 +144,7 @@ export default function LoginScreen({ navigation }) {
 
     setLoading(true);
     try {
+      analytics.trackSignUp(method);
       const payload = method === 'phone' ? { phone: identifier } : { email: identifier };
       const res = await client.post('/auth/send-otp', payload);
 
@@ -120,13 +152,18 @@ export default function LoginScreen({ navigation }) {
         identifier,
         method,
         maskedIdentifier: res.data.maskedIdentifier || identifier,
-        devOtp: res.data.mockOtp || null,
+        cooldownSeconds: res.data.cooldownSeconds || 45,
+        devOtp: typeof __DEV__ !== 'undefined' && __DEV__ ? (res.data.mockOtp || null) : null,
       });
     } catch (err) {
       if (err.response?.status === 429) {
-        Alert.alert('Rate Limited', err.response.data.error || 'Too many requests. Please try again later.');
+        Alert.alert('Please Wait', err.response.data?.error || 'Too many requests. Please try again later.');
       } else {
-        Alert.alert('Error', 'Failed to send verification code. Please try again.');
+        const msg =
+          err.userMessage ||
+          err.response?.data?.error ||
+          'Failed to send verification code. Please check your connection and try again.';
+        Alert.alert('Unable to Send Code', msg);
       }
     } finally {
       setLoading(false);
@@ -154,7 +191,9 @@ export default function LoginScreen({ navigation }) {
             <Text style={styles.brandEmoji}>🚇</Text>
             <Text style={styles.brandTitle}>Metro Buddy</Text>
             <Text style={styles.brandSub}>Find your commute companion</Text>
-            <Text style={styles.brandCity}>Delhi Metro</Text>
+            <View style={styles.betaTag}>
+              <Text style={styles.betaTagText}>CLOSED BETA 0.1.0 · DELHI NCR</Text>
+            </View>
           </View>
 
           {/* Method tab switcher */}
@@ -208,7 +247,7 @@ export default function LoginScreen({ navigation }) {
                 <Text style={styles.label}>Email Address</Text>
                 <TextInput
                   style={styles.emailInput}
-                  placeholder="you@example.com"
+                  placeholder="name@example.com"
                   placeholderTextColor="#999"
                   keyboardType="email-address"
                   autoCapitalize="none"
@@ -241,8 +280,80 @@ export default function LoginScreen({ navigation }) {
               ? "We'll send a 6-digit code to your phone."
               : "We'll send a 6-digit code to your email."}
           </Text>
+
+          {/* Beta Invite Code Link */}
+          <TouchableOpacity
+            style={styles.inviteLink}
+            onPress={() => {
+              setInviteResult(null);
+              setInviteModalVisible(true);
+            }}
+            activeOpacity={0.7}
+          >
+            <Text style={styles.inviteLinkText}>🎟️ Have a Beta Invite Code? Check Access</Text>
+          </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
+
+      {/* ─── Beta Code Verification Modal ─── */}
+      <Modal
+        visible={inviteModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setInviteModalVisible(false)}
+      >
+        <View style={styles.inviteOverlay}>
+          <View style={styles.inviteModalBox}>
+            <View style={styles.inviteHeader}>
+              <Text style={styles.inviteTitle}>Closed Beta Access</Text>
+              <TouchableOpacity onPress={() => setInviteModalVisible(false)} style={styles.inviteClose}>
+                <Text style={styles.inviteCloseText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+
+            <Text style={styles.inviteDesc}>
+              Enter your exclusive invitation code to verify cohort eligibility for the Delhi NCR closed beta.
+            </Text>
+
+            <TextInput
+              style={styles.inviteInput}
+              placeholder="e.g. BETA2026"
+              placeholderTextColor="#94a3b8"
+              autoCapitalize="characters"
+              value={inviteCodeInput}
+              onChangeText={(t) => {
+                setInviteCodeInput(t);
+                setInviteResult(null);
+              }}
+            />
+
+            {inviteResult?.error && (
+              <Text style={styles.inviteErrorText}>⚠️ {inviteResult.error}</Text>
+            )}
+
+            {inviteResult?.success && (
+              <View style={styles.inviteSuccessBox}>
+                <Text style={styles.inviteSuccessTitle}>✅ Verified!</Text>
+                <Text style={styles.inviteSuccessMsg}>{inviteResult.message}</Text>
+                <Text style={styles.inviteSuccessCohort}>Cohort: {inviteResult.cohort}</Text>
+              </View>
+            )}
+
+            <TouchableOpacity
+              style={[styles.inviteVerifyBtn, inviteVerifying && { opacity: 0.6 }]}
+              onPress={handleVerifyBetaCode}
+              disabled={inviteVerifying}
+              activeOpacity={0.8}
+            >
+              {inviteVerifying ? (
+                <ActivityIndicator color="#fff" size="small" />
+              ) : (
+                <Text style={styles.inviteVerifyBtnText}>Verify Invitation</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       {/* ─── Country Picker Modal ─── */}
       <Modal
@@ -421,4 +532,134 @@ const styles = StyleSheet.create({
   countryRowFlag: { fontSize: 24, marginRight: 12 },
   countryRowName: { flex: 1, fontSize: 15, fontWeight: '600', color: DARK },
   countryRowDial: { fontSize: 15, fontWeight: '700', color: '#64748b' },
+
+  // ─── Beta Styling ───
+  betaTag: {
+    marginTop: 6,
+    backgroundColor: '#e6fffa',
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#38b2ac',
+    alignSelf: 'center',
+  },
+  betaTagText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: TEAL,
+    letterSpacing: 0.8,
+  },
+  inviteLink: {
+    marginTop: 16,
+    paddingVertical: 8,
+    alignItems: 'center',
+  },
+  inviteLinkText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: TEAL,
+    textDecorationLine: 'underline',
+  },
+  inviteOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.65)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  inviteModalBox: {
+    backgroundColor: '#fff',
+    borderRadius: 20,
+    padding: 22,
+    width: '100%',
+    maxWidth: 400,
+    shadowColor: '#000',
+    shadowOpacity: 0.15,
+    shadowRadius: 10,
+    elevation: 8,
+  },
+  inviteHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  inviteTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: DARK,
+  },
+  inviteClose: {
+    padding: 4,
+  },
+  inviteCloseText: {
+    fontSize: 18,
+    color: '#94a3b8',
+    fontWeight: '700',
+  },
+  inviteDesc: {
+    fontSize: 13,
+    color: '#64748b',
+    lineHeight: 18,
+    marginBottom: 14,
+  },
+  inviteInput: {
+    backgroundColor: '#f8fafc',
+    borderWidth: 1.5,
+    borderColor: '#cbd5e1',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 16,
+    fontWeight: '700',
+    color: DARK,
+    marginBottom: 12,
+    textAlign: 'center',
+    letterSpacing: 2,
+  },
+  inviteErrorText: {
+    color: '#dc2626',
+    fontSize: 12,
+    fontWeight: '600',
+    marginBottom: 10,
+    textAlign: 'center',
+  },
+  inviteSuccessBox: {
+    backgroundColor: '#f0fdf4',
+    borderWidth: 1,
+    borderColor: '#86efac',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+    alignItems: 'center',
+  },
+  inviteSuccessTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#16a34a',
+    marginBottom: 2,
+  },
+  inviteSuccessMsg: {
+    fontSize: 12,
+    color: '#15803d',
+    textAlign: 'center',
+    marginBottom: 4,
+  },
+  inviteSuccessCohort: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#166534',
+  },
+  inviteVerifyBtn: {
+    backgroundColor: TEAL,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  inviteVerifyBtnText: {
+    color: '#fff',
+    fontWeight: '800',
+    fontSize: 15,
+  },
 });

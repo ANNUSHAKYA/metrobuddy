@@ -6,7 +6,7 @@ const OtpProvider = require('./OtpProvider');
 const otpStore = new Map();
 
 // Clean expired entries every 2 minutes
-setInterval(() => {
+const mockOtpCleanup = setInterval(() => {
   const now = Date.now();
   for (const [phone, entry] of otpStore) {
     if (now > entry.expiresAt) {
@@ -14,6 +14,7 @@ setInterval(() => {
     }
   }
 }, 120_000);
+if (mockOtpCleanup.unref) mockOtpCleanup.unref();
 
 class MockOtpProvider extends OtpProvider {
   constructor() {

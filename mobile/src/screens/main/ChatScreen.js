@@ -2,108 +2,163 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View, Text, TouchableOpacity, TextInput, FlatList,
   SafeAreaView, StyleSheet, StatusBar, Modal, Animated,
-  KeyboardAvoidingView, Platform, Alert, Image,
+  KeyboardAvoidingView, Platform, Alert, ActivityIndicator,
   useWindowDimensions,
 } from 'react-native';
-import client from '../../api/client';
-import { getSocket } from '../../api/socketClient';
+import chatService from '../../services/chatService';
+import mediaService from '../../services/mediaService';
 import { useAuthStore } from '../../store/useAuthStore';
+
+// Chat Components
+import AudioBubble from '../../components/chat/AudioBubble';
+import MediaBubble from '../../components/chat/MediaBubble';
+import ViewOnceBubble from '../../components/chat/ViewOnceBubble';
+import MediaPreviewModal from '../../components/chat/MediaPreviewModal';
+import MediaViewerModal from '../../components/chat/MediaViewerModal';
+import AudioRecorderBar from '../../components/chat/AudioRecorderBar';
+import CallEventBubble from '../../components/chat/CallEventBubble';
+import client from '../../api/client';
+import callService from '../../services/callService';
 
 const TEAL = '#008080';
 const BEIGE = '#F5F5DC';
-const DARK_TEAL = '#006666';
+const DARK = '#0f172a';
+const LIGHT_TEAL = '#f0fdfa';
 
-// ─── Premium placeholder media URLs ───
-const MOCK_PHOTOS = [
-  'https://images.unsplash.com/photo-1544620347-c4fd4a3d5957?w=600',
-  'https://images.unsplash.com/photo-1581092918056-0c4c3acd3789?w=600',
-  'https://images.unsplash.com/photo-1570125909232-eb263c188f7e?w=600',
-];
-const MOCK_VIDEOS = [
-  'https://images.unsplash.com/photo-1532939163844-547f958e91b4?w=600',
+const STARTER_SUGGESTIONS = [
+  'Hey! What time are you reaching the station?',
+  'Want to meet near the main ticket barriers?',
+  "Looks like we're taking the same route!",
 ];
 
-// ─── Main Component ────────────────────────────────────────────
 export default function ChatScreen({ route, navigation }) {
-  const { matchId, buddyHandle } = route.params;
-  const userId = useAuthStore((s) => s.user?.id);
-  const { width: screenWidth } = useWindowDimensions();
-  const isDesktop = screenWidth >= 768;
-  const chatMaxWidth = isDesktop ? 600 : '100%';
-  const mediaWidth = Math.min(screenWidth * 0.55, 320);
-  const mediaHeight = Math.min(screenWidth * 0.4, 240);
-  const modalImageSize = Math.min(screenWidth - 48, 400);
+  const {
+    conversationId: routeConvId,
+    connectionId,
+    matchId,
+    buddyId,
+    buddyHandle = 'Metro Buddy',
+    buddyAvatar = '🧑‍🤝‍🧑',
+    departureStation,
+    destinationStation,
+  } = route.params || {};
 
+  const currentUserId = useAuthStore((s) => s.user?.id);
+  const currentUserHandle = useAuthStore((s) => s.user?.anonymousHandle || 'Commuter');
+  const { width: screenWidth } = useWindowDimensions();
+  const isTablet = screenWidth >= 600;
+  const contentMaxWidth = isTablet ? 600 : '100%';
+
+  const [conversationId, setConversationId] = useState(routeConvId || null);
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState('');
-  const [showAttachDrawer, setShowAttachDrawer] = useState(false);
-  const [viewOnceMedia, setViewOnceMedia] = useState(null); // modal state
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isTyping, setIsTyping] = useState(false);
+  const [buddyTyping, setBuddyTyping] = useState(false);
+  const [isEnded, setIsEnded] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
+  const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [recordingTime, setRecordingTime] = useState(0);
-  const [playingVoiceId, setPlayingVoiceId] = useState(null);
-  const [voiceProgress, setVoiceProgress] = useState({});
+  const [failedMessages, setFailedMessages] = useState({});
+
+  // Modals for Media
+  const [previewAsset, setPreviewAsset] = useState(null); // { uri, type, duration, fileName, mimeType }
+  const [viewerData, setViewerData] = useState(null);     // { url, type, isViewOnce, message }
 
   const flatListRef = useRef(null);
-  const recordTimerRef = useRef(null);
-  const voiceTimerRef = useRef(null);
+  const typingTimerRef = useRef(null);
+  const typingIndicatorAnim = useRef(new Animated.Value(0)).current;
 
-  // ─── Waveform animation bars ───
-  const waveBars = useRef(
-    Array.from({ length: 20 }, () => new Animated.Value(4))
-  ).current;
-
-  // ─── Real-Time WebSockets + Backup Polling ───
+  // ─── 1. Resolve / Initialize Conversation ───
   useEffect(() => {
-    const fetchMessages = async () => {
+    let isMounted = true;
+
+    async function initChat() {
       try {
-        const res = await client.get(`/chat/${matchId}/messages`);
-        setMessages(res.data);
+        let activeConvId = routeConvId;
+
+        if (!activeConvId && (connectionId || matchId)) {
+          const targetId = connectionId || matchId;
+          const conv = await chatService.getOrCreateConversation(targetId);
+          activeConvId = conv.id;
+          if (isMounted) setConversationId(conv.id);
+        }
+
+        if (activeConvId) {
+          const initialMsgs = await chatService.getMessages(activeConvId, { limit: 50 });
+          if (isMounted) {
+            setMessages(initialMsgs);
+            chatService.markAsRead(activeConvId);
+          }
+        }
       } catch (err) {
-        // silently fail polling
+        console.warn('⚠️ [Chat] Initialization warning:', err.message);
+      } finally {
+        if (isMounted) setLoading(false);
       }
-    };
-    fetchMessages();
-
-    // Attach Socket.IO
-    const socket = getSocket();
-    if (socket) {
-      socket.emit('chat:join', { matchId });
-
-      socket.on('chat:message', (newMsg) => {
-        console.log('⚡ [Socket] Real-time message received:', newMsg);
-        setMessages((prev) => {
-          if (prev.find((m) => m.id === newMsg.id)) return prev;
-          return [...prev, newMsg];
-        });
-      });
-
-      socket.on('chat:view_once_opened', ({ messageId }) => {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === messageId ? { ...m, isOpened: true, mediaUrl: null, content: 'Opened' } : m
-          )
-        );
-      });
-
-      socket.on('journey:ended', () => {
-        Alert.alert('Commute Ended', 'Your metro buddy has ended the commute.');
-        navigation.replace('JourneyCreation');
-      });
     }
 
-    const interval = setInterval(fetchMessages, 3000);
-    return () => {
-      clearInterval(interval);
-      if (socket) {
-        socket.emit('chat:leave', { matchId });
-        socket.off('chat:message');
-        socket.off('chat:view_once_opened');
-        socket.off('journey:ended');
-      }
-    };
-  }, [matchId, navigation]);
+    initChat();
 
-  // ─── Auto-scroll to bottom on new messages ───
+    return () => {
+      isMounted = false;
+    };
+  }, [routeConvId, connectionId, matchId]);
+
+  // ─── 2. Real-Time Socket.IO Subscriptions ───
+  useEffect(() => {
+    if (!conversationId) return;
+
+    chatService.joinConversation(conversationId);
+
+    // Subscribe to new incoming messages
+    const unsubMessages = chatService.subscribeToMessages(conversationId, (newMsg) => {
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === newMsg.id)) return prev;
+        return [...prev, newMsg];
+      });
+
+      if (newMsg.senderId !== currentUserId) {
+        chatService.markAsRead(conversationId);
+      }
+    });
+
+    // Subscribe to typing indicator
+    const unsubTyping = chatService.subscribeToTyping(conversationId, (data) => {
+      if (data.userId !== currentUserId) {
+        setBuddyTyping(data.isTyping);
+      }
+    });
+
+    // Subscribe to view-once consumption event
+    const unsubViewOnce = chatService.subscribeToViewOnceConsumed(conversationId, (data) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === data.messageId
+            ? { ...m, viewOnceConsumedAt: data.consumedAt, viewOnceConsumedBy: data.consumedBy }
+            : m
+        )
+      );
+    });
+
+    // Subscribe to connection ended
+    const unsubEnded = chatService.subscribeToConversationEnded(conversationId, () => {
+      setIsEnded(true);
+      Alert.alert('Connection Ended', 'This Metro Buddy commute connection has ended.');
+    });
+
+    return () => {
+      chatService.leaveConversation(conversationId);
+      unsubMessages();
+      unsubTyping();
+      unsubViewOnce();
+      unsubEnded();
+    };
+  }, [conversationId, currentUserId]);
+
+  // ─── 3. Auto-scroll on new message ───
   useEffect(() => {
     if (messages.length > 0) {
       setTimeout(() => {
@@ -112,831 +167,863 @@ export default function ChatScreen({ route, navigation }) {
     }
   }, [messages.length]);
 
-  // ─── Start waveform animation ───
-  const startWaveAnimation = useCallback(() => {
-    waveBars.forEach((bar) => {
-      const animate = () => {
+  // ─── 4. Typing Indicator Animation ───
+  useEffect(() => {
+    if (buddyTyping) {
+      Animated.loop(
         Animated.sequence([
-          Animated.timing(bar, {
-            toValue: Math.random() * 22 + 4,
-            duration: 80 + Math.random() * 120,
-            useNativeDriver: false,
-          }),
-          Animated.timing(bar, {
-            toValue: 4,
-            duration: 80 + Math.random() * 120,
-            useNativeDriver: false,
-          }),
-        ]).start(animate);
-      };
-      animate();
-    });
-  }, [waveBars]);
-
-  const stopWaveAnimation = useCallback(() => {
-    waveBars.forEach((bar) => {
-      bar.stopAnimation();
-      bar.setValue(4);
-    });
-  }, [waveBars]);
-
-  // ─── Send text message ───
-  const handleSendText = async () => {
-    const trimmed = inputText.trim();
-    if (!trimmed) return;
-    setInputText('');
-    try {
-      await client.post(`/chat/${matchId}/messages`, {
-        type: 'text',
-        content: trimmed,
-      });
-    } catch (err) {
-      Alert.alert('Error', 'Failed to send message');
+          Animated.timing(typingIndicatorAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
+          Animated.timing(typingIndicatorAnim, { toValue: 0.3, duration: 400, useNativeDriver: true }),
+        ])
+      ).start();
+    } else {
+      typingIndicatorAnim.setValue(0);
     }
-  };
+  }, [buddyTyping, typingIndicatorAnim]);
 
-  // ─── Send media ───
-  const handleSendMedia = async (isViewOnce, isVideo = false) => {
-    setShowAttachDrawer(false);
-    const pool = isVideo ? MOCK_VIDEOS : MOCK_PHOTOS;
-    const mediaUrl = pool[Math.floor(Math.random() * pool.length)];
-    try {
-      await client.post(`/chat/${matchId}/messages`, {
-        type: 'media',
-        content: isViewOnce
-          ? (isVideo ? '🎬 View-Once Video' : '📷 View-Once Photo')
-          : (isVideo ? '🎬 Video' : '📷 Photo'),
-        mediaUrl,
-        viewOnce: isViewOnce,
-      });
-    } catch (err) {
-      Alert.alert('Error', 'Failed to send media');
-    }
-  };
+  // ─── 5. Handle Input Change & Typing Broadcast ───
+  const handleInputChange = (text) => {
+    setInputText(text);
 
-  // ─── Record voice note ───
-  const handleRecordStart = () => {
-    setIsRecording(true);
-    setRecordingTime(0);
-    startWaveAnimation();
-    recordTimerRef.current = setInterval(() => {
-      setRecordingTime((prev) => prev + 1);
-    }, 1000);
-  };
-
-  const handleRecordStop = async () => {
-    setIsRecording(false);
-    stopWaveAnimation();
-    clearInterval(recordTimerRef.current);
-    const duration = recordingTime || 1;
-    setRecordingTime(0);
-    try {
-      await client.post(`/chat/${matchId}/messages`, {
-        type: 'voice',
-        content: `🎤 Voice Note`,
-        duration,
-      });
-    } catch (err) {
-      Alert.alert('Error', 'Failed to send voice note');
-    }
-  };
-
-  // ─── Simulate buddy reply ───
-  const handleSimulateReply = async () => {
-    try {
-      await client.post(`/chat/${matchId}/simulate-reply`);
-    } catch (err) {
-      Alert.alert('Error', 'Failed to simulate reply');
-    }
-  };
-
-  // ─── View once reveal ───
-  const handleRevealViewOnce = async (msg) => {
-    if (msg.isOpened) return;
-    setViewOnceMedia(msg);
-  };
-
-  const handleCloseViewOnce = async () => {
-    if (viewOnceMedia) {
-      try {
-        await client.post(`/chat/message/${viewOnceMedia.id}/reveal`);
-      } catch (err) {
-        // ignore errors
+    if (conversationId && !isEnded) {
+      if (!isTyping && text.length > 0) {
+        setIsTyping(true);
+        chatService.sendTyping(conversationId, true, currentUserHandle);
       }
-      setViewOnceMedia(null);
+
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = setTimeout(() => {
+        setIsTyping(false);
+        chatService.sendTyping(conversationId, false, currentUserHandle);
+      }, 2000);
     }
   };
 
-  // ─── Voice note playback simulation ───
-  const handlePlayVoice = (msg) => {
-    if (playingVoiceId === msg.id) {
-      // stop
-      clearInterval(voiceTimerRef.current);
-      setPlayingVoiceId(null);
-      setVoiceProgress((prev) => ({ ...prev, [msg.id]: 0 }));
+  // ─── 6. Send Text Message ───
+  const handleSendMessage = async (textToSend = null) => {
+    const content = (textToSend || inputText).trim();
+    if (!content || isEnded) return;
+
+    if (!conversationId) {
+      Alert.alert('Error', 'Conversation is initializing. Please try again.');
       return;
     }
-    setPlayingVoiceId(msg.id);
-    setVoiceProgress((prev) => ({ ...prev, [msg.id]: 0 }));
-    const totalDuration = (msg.duration || 3) * 10; // 100ms ticks
-    let tick = 0;
-    voiceTimerRef.current = setInterval(() => {
-      tick += 1;
-      setVoiceProgress((prev) => ({
-        ...prev,
-        [msg.id]: Math.min(tick / totalDuration, 1),
-      }));
-      if (tick >= totalDuration) {
-        clearInterval(voiceTimerRef.current);
-        setPlayingVoiceId(null);
-      }
-    }, 100);
-  };
 
-  // ─── Format time ───
-  const formatDuration = (secs) => {
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  };
+    if (!textToSend) setInputText('');
+    setSending(true);
 
-  // ─── Render a single message ───
-  const renderMessage = ({ item }) => {
-    const isMine = item.senderId === userId;
-    const bubbleStyle = isMine ? styles.myBubble : styles.theirBubble;
-    const textStyle = isMine ? styles.myText : styles.theirText;
-    const timeStyle = isMine ? styles.myTime : styles.theirTime;
+    const tempId = 'temp_' + Date.now();
+    const optimisticMsg = {
+      id: tempId,
+      conversationId,
+      senderId: currentUserId,
+      content,
+      messageType: 'text',
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+    };
 
-    // Voice note message
-    if (item.type === 'voice') {
-      const progress = voiceProgress[item.id] || 0;
-      const isPlaying = playingVoiceId === item.id;
-      return (
-        <View style={[styles.bubbleRow, isMine && styles.bubbleRowRight]}>
-          <View style={[bubbleStyle, styles.voiceBubble]}>
-            <TouchableOpacity
-              onPress={() => handlePlayVoice(item)}
-              style={styles.playButton}
-            >
-              <Text style={styles.playIcon}>{isPlaying ? '⏸' : '▶️'}</Text>
-            </TouchableOpacity>
-            <View style={styles.voiceWaveContainer}>
-              {Array.from({ length: 16 }).map((_, i) => (
-                <View
-                  key={i}
-                  style={[
-                    styles.voiceBar,
-                    {
-                      height: 4 + Math.sin(i * 0.8 + (item.id % 10)) * 10 + 6,
-                      backgroundColor:
-                        i / 16 <= progress
-                          ? isMine ? '#fff' : TEAL
-                          : isMine ? 'rgba(255,255,255,0.35)' : '#cbd5e1',
-                    },
-                  ]}
-                />
-              ))}
-            </View>
-            <Text style={[timeStyle, { marginLeft: 8, minWidth: 32 }]}>
-              {formatDuration(item.duration || 0)}
-            </Text>
-          </View>
-        </View>
+    setMessages((prev) => [...prev, optimisticMsg]);
+
+    try {
+      const savedMsg = await chatService.sendMessage(conversationId, content);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...savedMsg, status: 'sent' } : m))
       );
+    } catch (err) {
+      console.error('❌ [Chat] Send error:', err.message);
+      setFailedMessages((prev) => ({ ...prev, [tempId]: content }));
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...m, status: 'failed' } : m))
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  // ─── 7. Voice Recording Handlers ───
+  const handleStartRecording = async () => {
+    if (isEnded) return;
+    const started = await mediaService.startRecording();
+    if (started) {
+      setIsRecording(true);
+    }
+  };
+
+  const handleSendRecording = async (audioData) => {
+    setIsRecording(false);
+    if (!audioData || !conversationId) return;
+
+    const tempId = 'temp_audio_' + Date.now();
+    const optimisticMsg = {
+      id: tempId,
+      conversationId,
+      senderId: currentUserId,
+      messageType: 'voice',
+      duration: audioData.duration,
+      content: `🎤 Voice Note (${audioData.duration}s)`,
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+    };
+
+    setMessages((prev) => [...prev, optimisticMsg]);
+
+    try {
+      const savedMsg = await chatService.sendMediaMessage(conversationId, {
+        fileUri: audioData.uri,
+        fileName: audioData.fileName,
+        mimeType: audioData.mimeType,
+        messageType: 'voice',
+        duration: audioData.duration,
+      });
+
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...savedMsg, status: 'sent' } : m))
+      );
+    } catch (err) {
+      console.error('❌ [Chat] Audio upload error:', err.message);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...m, status: 'failed' } : m))
+      );
+      Alert.alert('Upload Failed', 'Failed to upload voice note. Please try again.');
+    }
+  };
+
+  // ─── 8. Photo & Video Picking ───
+  const handleTakePhoto = async () => {
+    setShowAttachMenu(false);
+    const asset = await mediaService.takePhoto();
+    if (asset) setPreviewAsset(asset);
+  };
+
+  const handlePickPhoto = async () => {
+    setShowAttachMenu(false);
+    const asset = await mediaService.pickPhoto();
+    if (asset) setPreviewAsset(asset);
+  };
+
+  const handlePickVideo = async () => {
+    setShowAttachMenu(false);
+    const asset = await mediaService.pickVideo();
+    if (asset) setPreviewAsset(asset);
+  };
+
+  // ─── 9. Confirm Send Media from Preview Modal ───
+  const handleConfirmSendMedia = async ({ isViewOnce }) => {
+    if (!previewAsset || !conversationId) return;
+
+    const isVideo = previewAsset.type === 'video';
+    let messageType = isVideo ? 'video' : 'image';
+    if (isViewOnce) {
+      messageType = isVideo ? 'view_once_video' : 'view_once_image';
     }
 
-    // Media / View-once message
-    if (item.type === 'media') {
-      if (item.viewOnce) {
-        return (
-          <View style={[styles.bubbleRow, isMine && styles.bubbleRowRight]}>
-            <TouchableOpacity
-              style={[bubbleStyle, styles.viewOnceBubble]}
-              onPress={() => !item.isOpened && handleRevealViewOnce(item)}
-              disabled={item.isOpened}
-            >
-              <Text style={styles.viewOnceIcon}>
-                {item.isOpened ? '⊘' : '🔒'}
-              </Text>
-              <Text style={[textStyle, item.isOpened && styles.openedText]}>
-                {item.isOpened
-                  ? 'Opened'
-                  : `Tap to view (View Once)`}
-              </Text>
-            </TouchableOpacity>
-          </View>
+    setIsUploading(true);
+
+    const tempId = 'temp_media_' + Date.now();
+    const optimisticMsg = {
+      id: tempId,
+      conversationId,
+      senderId: currentUserId,
+      messageType,
+      duration: previewAsset.duration || null,
+      content: isViewOnce ? '🔒 View Once' : isVideo ? '🎬 Video' : '📷 Photo',
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+    };
+
+    setMessages((prev) => [...prev, optimisticMsg]);
+
+    try {
+      const savedMsg = await chatService.sendMediaMessage(conversationId, {
+        fileUri: previewAsset.uri,
+        fileName: previewAsset.fileName,
+        mimeType: previewAsset.mimeType,
+        messageType,
+        duration: previewAsset.duration || null,
+      });
+
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...savedMsg, status: 'sent' } : m))
+      );
+
+      setPreviewAsset(null);
+    } catch (err) {
+      console.error('❌ [Chat] Media upload error:', err.message);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...m, status: 'failed' } : m))
+      );
+      Alert.alert('Upload Failed', 'Failed to upload media. Please try again.');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  // ─── 10. Open View-Once Media ───
+  const handleOpenViewOnce = async (msg) => {
+    try {
+      const data = await chatService.consumeViewOnceMedia(conversationId, msg.id);
+      if (data?.signedUrl) {
+        // Mark locally as consumed
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msg.id ? { ...m, viewOnceConsumedAt: new Date().toISOString() } : m
+          )
         );
+
+        setViewerData({
+          url: data.signedUrl,
+          type: msg.messageType.includes('video') ? 'video' : 'image',
+          isViewOnce: true,
+          message: msg,
+        });
       }
-      // Regular media
+    } catch (err) {
+      Alert.alert('Expired', err.response?.data?.error || 'This view-once media has already expired.');
+    }
+  };
+
+  // ─── 11. Open Normal Media Viewer ───
+  const handleOpenNormalMedia = ({ url, type, message }) => {
+    setViewerData({
+      url,
+      type,
+      isViewOnce: false,
+      message,
+    });
+  };
+
+  // ─── 12. Safety Actions (Report / Block / End) ───
+  const handleEndConnection = () => {
+    setShowMenu(false);
+    Alert.alert(
+      'End Connection',
+      `Are you sure you want to end your Metro Buddy connection with ${buddyHandle}?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'End Connection',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              if (conversationId) {
+                await chatService.endConversation(conversationId);
+              }
+              setIsEnded(true);
+              Alert.alert('Connection Ended', 'You can no longer send messages.');
+            } catch (err) {
+              Alert.alert('Error', 'Failed to end connection');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleBlockUser = () => {
+    setShowMenu(false);
+    Alert.alert(
+      'Block Commuter',
+      `Block ${buddyHandle}? They will no longer be able to match with you or message you.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Block',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              if (conversationId) {
+                await chatService.blockBuddy(conversationId);
+              }
+              setIsEnded(true);
+              Alert.alert('Blocked', `${buddyHandle} has been blocked.`);
+              navigation.goBack();
+            } catch (err) {
+              Alert.alert('Error', 'Failed to block user');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleReportUser = () => {
+    setShowMenu(false);
+    Alert.alert(
+      'Report Commuter',
+      'Thank you for keeping Metro Buddy safe. Our safety team has been notified and will review this account.',
+      [{ text: 'OK' }]
+    );
+  };
+
+  const handleStartCall = async (callType = 'VOICE') => {
+    if (!buddyId) {
+      Alert.alert('Call Unavailable', "Calling isn't available for this connection.");
+      return;
+    }
+
+    try {
+      const res = await client.get(`/calls/eligibility/${buddyId}?connectionId=${connectionId || ''}`);
+      if (!res.data.eligible) {
+        Alert.alert('Call Unavailable', res.data.reason || "Calling isn't available for this connection.");
+        return;
+      }
+
+      await callService.initiateCall({
+        receiverId: buddyId,
+        connectionId,
+        type: callType,
+        peerHandle: buddyHandle,
+        peerAvatar: buddyAvatar,
+      });
+    } catch (err) {
+      console.warn('⚠️ [ChatScreen] Call initiate error:', err.message);
+      Alert.alert('Call Unavailable', "Calling isn't available for this connection.");
+    }
+  };
+
+  // ─── 13. Render Message Item ───
+  const renderMessage = ({ item, index }) => {
+    if (item.messageType === 'call_event') {
       return (
-        <View style={[styles.bubbleRow, isMine && styles.bubbleRowRight]}>
-          <View style={[bubbleStyle, styles.mediaBubble]}>
-            {item.mediaUrl && (
-              <Image
-                source={{ uri: item.mediaUrl }}
-                style={styles.mediaImage}
-                resizeMode="cover"
-              />
-            )}
-            <Text style={[textStyle, { marginTop: 6 }]}>{item.content}</Text>
-          </View>
-        </View>
+        <CallEventBubble
+          message={item}
+          onCallBack={(type) => handleStartCall(type)}
+        />
       );
     }
 
-    // Text message (default)
+    const isMine = item.senderId === currentUserId;
+    const isFailed = item.status === 'failed';
+    const isSending = item.status === 'sending';
+
+    const prevMsg = index > 0 ? messages[index - 1] : null;
+    const showSender = !isMine && (!prevMsg || prevMsg.senderId !== item.senderId);
+
+    const timeStr = item.createdAt
+      ? new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : '';
+
+    const isVoice = item.messageType === 'voice';
+    const isMedia = item.messageType === 'image' || item.messageType === 'video';
+    const isViewOnce = item.messageType === 'view_once_image' || item.messageType === 'view_once_video';
+
     return (
-      <View style={[styles.bubbleRow, isMine && styles.bubbleRowRight]}>
-        <View style={bubbleStyle}>
-          <Text style={textStyle}>{item.content}</Text>
-          <Text style={timeStyle}>
-            {new Date(item.createdAt).toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-            })}
-          </Text>
+      <View style={[styles.bubbleWrapper, isMine ? styles.bubbleRight : styles.bubbleLeft]}>
+        {showSender && <Text style={styles.senderHandle}>{buddyHandle}</Text>}
+
+        <View style={[styles.bubble, isMine ? styles.myBubble : styles.theirBubble]}>
+          {isVoice ? (
+            <AudioBubble message={item} isMine={isMine} />
+          ) : isMedia ? (
+            <MediaBubble message={item} isMine={isMine} onPressMedia={handleOpenNormalMedia} />
+          ) : isViewOnce ? (
+            <ViewOnceBubble message={item} isMine={isMine} onOpenViewOnce={handleOpenViewOnce} />
+          ) : (
+            <Text style={[styles.messageText, isMine ? styles.myMessageText : styles.theirMessageText]}>
+              {item.content}
+            </Text>
+          )}
+
+          <View style={styles.bubbleFooter}>
+            <Text style={[styles.timestamp, isMine ? styles.myTimestamp : styles.theirTimestamp]}>
+              {timeStr}
+            </Text>
+            {isMine && (
+              <Text style={styles.statusCheck}>
+                {isSending ? '🕒' : isFailed ? '⚠️' : '✓'}
+              </Text>
+            )}
+          </View>
         </View>
+
+        {isFailed && (
+          <TouchableOpacity onPress={() => handleSendMessage(item.content)} style={styles.retryBtn}>
+            <Text style={styles.retryText}>Failed. Tap to retry</Text>
+          </TouchableOpacity>
+        )}
       </View>
     );
   };
 
-  // ─── Render ───
   return (
-    <SafeAreaView style={[styles.container, isDesktop && styles.containerDesktop]}>
-      <StatusBar barStyle="light-content" backgroundColor={DARK_TEAL} />
+    <SafeAreaView style={styles.container}>
+      <StatusBar barStyle="dark-content" backgroundColor="#fff" />
 
       {/* ─── Header ─── */}
-      <View style={[styles.header, isDesktop && { alignSelf: 'center', maxWidth: chatMaxWidth, width: '100%' }]}>
-        <TouchableOpacity
-          style={styles.backButton}
-          onPress={() => navigation.goBack()}
-        >
-          <Text style={styles.backIcon}>←</Text>
+      <View style={styles.header}>
+        <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
+          <Text style={styles.backBtnText}>←</Text>
         </TouchableOpacity>
-        <View style={styles.headerInfo}>
-          <View style={styles.avatarCircle}>
-            <Text style={styles.avatarEmoji}>🧑‍🤝‍🧑</Text>
-          </View>
-          <View>
-            <Text style={styles.headerName}>{buddyHandle || 'Metro Buddy'}</Text>
-            <Text style={styles.headerStatus}>Matched • Active</Text>
-          </View>
-        </View>
+
         <TouchableOpacity
-          style={styles.simReplyButton}
-          onPress={handleSimulateReply}
+          style={styles.headerProfile}
+          onPress={() => buddyId && navigation.navigate('CommuterProfile', { commuterUserId: buddyId, connectionId })}
+          activeOpacity={buddyId ? 0.7 : 1}
+          accessibilityLabel="View commuter profile"
         >
-          <Text style={styles.simReplyText}>🤖</Text>
+          <View style={styles.avatarBox}>
+            <Text style={styles.avatarEmoji}>{buddyAvatar}</Text>
+          </View>
+          <View style={styles.headerTextCol}>
+            <Text style={styles.headerName} numberOfLines={1}>{buddyHandle}</Text>
+            <Text style={styles.headerSub} numberOfLines={1}>
+              {departureStation && destinationStation
+                ? `${departureStation} → ${destinationStation}`
+                : 'Tap to view profile'}
+            </Text>
+          </View>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.journeyHeaderBtn}
+          onPress={() =>
+            navigation.navigate('JourneyDetails', {
+              connectionId,
+              conversationId,
+            })
+          }
+        >
+          <Text style={styles.journeyHeaderBtnText}>🚇 Journey</Text>
+        </TouchableOpacity>
+
+        {/* Call Buttons */}
+        <TouchableOpacity
+          style={styles.headerCallBtn}
+          onPress={() => handleStartCall('VOICE')}
+          accessibilityLabel="Voice Call"
+        >
+          <Text style={styles.headerCallIcon}>📞</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.headerCallBtn}
+          onPress={() => handleStartCall('VIDEO')}
+          accessibilityLabel="Video Call"
+        >
+          <Text style={styles.headerCallIcon}>📹</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.menuBtn} onPress={() => setShowMenu(true)}>
+          <Text style={styles.menuBtnText}>⋯</Text>
         </TouchableOpacity>
       </View>
 
-      {/* ─── Messages ─── */}
+      {/* ─── Main Chat Area ─── */}
       <KeyboardAvoidingView
         style={styles.chatArea}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-        keyboardVerticalOffset={0}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
       >
-        <FlatList
-          ref={flatListRef}
-          data={messages}
-          keyExtractor={(item) => item.id}
-          renderItem={renderMessage}
-          contentContainerStyle={[styles.messagesList, isDesktop && { maxWidth: chatMaxWidth, alignSelf: 'center', width: '100%' }]}
-          showsVerticalScrollIndicator={false}
-          ListEmptyComponent={
-            <View style={styles.emptyChat}>
-              <Text style={styles.emptyChatEmoji}>💬</Text>
-              <Text style={styles.emptyChatText}>
-                Say hello to your Metro Buddy!
-              </Text>
-              <Text style={styles.emptyChatSub}>
-                Messages auto-expire when your commute ends.
-              </Text>
-            </View>
-          }
-        />
+        {loading ? (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator size="large" color={TEAL} />
+            <Text style={styles.loadingText}>Opening secure chat...</Text>
+          </View>
+        ) : (
+          <FlatList
+            ref={flatListRef}
+            data={messages}
+            keyExtractor={(item) => item.id}
+            renderItem={renderMessage}
+            contentContainerStyle={[styles.messageList, isTablet && { alignSelf: 'center', width: '100%', maxWidth: contentMaxWidth }]}
+            showsVerticalScrollIndicator={false}
+            ListEmptyComponent={
+              <View style={styles.emptyContainer}>
+                <View style={styles.emptyIconCircle}>
+                  <Text style={styles.emptyIcon}>👋</Text>
+                </View>
+                <Text style={styles.emptyTitle}>You're Metro Buddies!</Text>
+                <Text style={styles.emptySubtitle}>
+                  Say hello, send voice notes, and coordinate where to meet for your Delhi Metro commute.
+                </Text>
 
-        {/* ─── Voice Recording Overlay ─── */}
-        {isRecording && (
-          <View style={styles.recordingOverlay}>
-            <View style={styles.waveformRow}>
-              {waveBars.map((bar, i) => (
-                <Animated.View
-                  key={i}
-                  style={[styles.waveBar, { height: bar }]}
-                />
-              ))}
-            </View>
-            <Text style={styles.recordingTimer}>
-              {formatDuration(recordingTime)}
+                <View style={styles.suggestionsContainer}>
+                  <Text style={styles.suggestionsLabel}>SUGGESTED MESSAGES</Text>
+                  {STARTER_SUGGESTIONS.map((sug, idx) => (
+                    <TouchableOpacity
+                      key={idx}
+                      style={styles.suggestionChip}
+                      onPress={() => handleSendMessage(sug)}
+                      activeOpacity={0.75}
+                    >
+                      <Text style={styles.suggestionText}>{sug}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+            }
+          />
+        )}
+
+        {/* Typing Indicator */}
+        {buddyTyping && (
+          <View style={styles.typingRow}>
+            <Animated.View style={[styles.typingDot, { opacity: typingIndicatorAnim }]} />
+            <Text style={styles.typingText}>{buddyHandle} is typing...</Text>
+          </View>
+        )}
+
+        {/* ─── Audio Recording Bar or Message Composer ─── */}
+        {isEnded ? (
+          <View style={styles.endedBanner}>
+            <Text style={styles.endedBannerText}>
+              🔒 Your Metro Buddy connection has ended. Messages are read-only.
             </Text>
-            <TouchableOpacity
-              style={styles.stopRecordButton}
-              onPress={handleRecordStop}
-            >
-              <Text style={styles.stopRecordIcon}>⬆️</Text>
-              <Text style={styles.stopRecordText}>Send</Text>
-            </TouchableOpacity>
           </View>
-        )}
+        ) : isRecording ? (
+          <AudioRecorderBar
+            onSendRecording={handleSendRecording}
+            onCancelRecording={() => setIsRecording(false)}
+          />
+        ) : (
+          <View style={[styles.composerBar, isTablet && { alignSelf: 'center', width: '100%', maxWidth: contentMaxWidth }]}>
+            {/* Media Attachment '+' Button */}
+            <TouchableOpacity
+              style={styles.plusBtn}
+              onPress={() => setShowAttachMenu(true)}
+              activeOpacity={0.75}
+            >
+              <Text style={styles.plusBtnText}>＋</Text>
+            </TouchableOpacity>
 
-        {/* ─── Attachment Drawer ─── */}
-        {showAttachDrawer && (
-          <View style={styles.attachDrawer}>
-            <TouchableOpacity
-              style={styles.attachOption}
-              onPress={() => handleSendMedia(false, false)}
-            >
-              <Text style={styles.attachIcon}>📷</Text>
-              <Text style={styles.attachLabel}>Photo</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.attachOption}
-              onPress={() => handleSendMedia(false, true)}
-            >
-              <Text style={styles.attachIcon}>🎬</Text>
-              <Text style={styles.attachLabel}>Video</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.attachOption}
-              onPress={() => handleSendMedia(true, false)}
-            >
-              <Text style={styles.attachIcon}>🔒</Text>
-              <Text style={styles.attachLabel}>View-Once Photo</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.attachOption}
-              onPress={() => handleSendMedia(true, true)}
-            >
-              <Text style={styles.attachIcon}>🔐</Text>
-              <Text style={styles.attachLabel}>View-Once Video</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        {/* ─── Input Bar ─── */}
-        {!isRecording && (
-          <View style={[styles.inputBar, isDesktop && { maxWidth: chatMaxWidth, alignSelf: 'center', width: '100%' }]}>
-            <TouchableOpacity
-              style={styles.attachButton}
-              onPress={() => setShowAttachDrawer(!showAttachDrawer)}
-            >
-              <Text style={styles.attachButtonIcon}>＋</Text>
-            </TouchableOpacity>
             <TextInput
-              style={styles.textInput}
-              placeholder="Message…"
+              style={styles.input}
+              placeholder="Type a message..."
               placeholderTextColor="#94a3b8"
               value={inputText}
-              onChangeText={setInputText}
-              onFocus={() => setShowAttachDrawer(false)}
-              onSubmitEditing={handleSendText}
-              returnKeyType="send"
+              onChangeText={handleInputChange}
+              multiline
+              maxLength={1000}
             />
-            {inputText.trim() ? (
+
+            {/* Dynamic Send / Mic Toggle */}
+            {inputText.trim().length > 0 ? (
               <TouchableOpacity
-                style={styles.sendButton}
-                onPress={handleSendText}
+                style={[styles.sendBtn, sending && styles.sendBtnDisabled]}
+                onPress={() => handleSendMessage()}
+                disabled={sending}
+                activeOpacity={0.8}
               >
-                <Text style={styles.sendIcon}>⬆️</Text>
+                <Text style={styles.sendBtnText}>Send</Text>
               </TouchableOpacity>
             ) : (
               <TouchableOpacity
-                style={styles.micButton}
-                onPressIn={handleRecordStart}
+                style={styles.micBtn}
+                onPress={handleStartRecording}
+                activeOpacity={0.8}
               >
-                <Text style={styles.micIcon}>🎙️</Text>
+                <Text style={styles.micBtnIcon}>🎙️</Text>
               </TouchableOpacity>
             )}
           </View>
         )}
       </KeyboardAvoidingView>
 
-      {/* ─── View-Once Media Modal ─── */}
-      <Modal
-        visible={!!viewOnceMedia}
-        transparent
-        animationType="fade"
-        onRequestClose={handleCloseViewOnce}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalLabel}>🔒 View Once</Text>
-            {viewOnceMedia?.mediaUrl && (
-              <Image
-                source={{ uri: viewOnceMedia.mediaUrl }}
-                style={styles.modalImage}
-                resizeMode="contain"
-              />
-            )}
-            <Text style={styles.modalWarning}>
-              This media will disappear after you close this viewer.
-            </Text>
-            <TouchableOpacity
-              style={styles.modalCloseButton}
-              onPress={handleCloseViewOnce}
-            >
-              <Text style={styles.modalCloseText}>Close & Delete</Text>
+      {/* ─── Media Attachment Bottom Sheet ─── */}
+      <Modal visible={showAttachMenu} transparent animationType="fade" onRequestClose={() => setShowAttachMenu(false)}>
+        <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={() => setShowAttachMenu(false)}>
+          <View style={styles.attachCard}>
+            <Text style={styles.attachTitle}>Share with Metro Buddy</Text>
+
+            <View style={styles.attachOptionsGrid}>
+              <TouchableOpacity style={styles.attachOption} onPress={handleTakePhoto} activeOpacity={0.8}>
+                <View style={[styles.attachIconCircle, { backgroundColor: '#eff6ff' }]}>
+                  <Text style={styles.attachEmoji}>📷</Text>
+                </View>
+                <Text style={styles.attachLabel}>Camera</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.attachOption} onPress={handlePickPhoto} activeOpacity={0.8}>
+                <View style={[styles.attachIconCircle, { backgroundColor: '#fdf2f8' }]}>
+                  <Text style={styles.attachEmoji}>🖼️</Text>
+                </View>
+                <Text style={styles.attachLabel}>Photo</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.attachOption} onPress={handlePickVideo} activeOpacity={0.8}>
+                <View style={[styles.attachIconCircle, { backgroundColor: '#f0fdf4' }]}>
+                  <Text style={styles.attachEmoji}>🎬</Text>
+                </View>
+                <Text style={styles.attachLabel}>Video</Text>
+              </TouchableOpacity>
+            </View>
+
+            <TouchableOpacity style={styles.cancelMenuItem} onPress={() => setShowAttachMenu(false)}>
+              <Text style={styles.cancelMenuText}>Cancel</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* ─── Media Preview Modal (Before Send) ─── */}
+      <MediaPreviewModal
+        visible={!!previewAsset}
+        mediaAsset={previewAsset}
+        isUploading={isUploading}
+        onSend={handleConfirmSendMedia}
+        onCancel={() => setPreviewAsset(null)}
+      />
+
+      {/* ─── Full-Screen Media Viewer Modal (Normal & View-Once) ─── */}
+      <MediaViewerModal
+        visible={!!viewerData}
+        mediaData={viewerData}
+        onClose={() => setViewerData(null)}
+      />
+
+      {/* ─── Safety & Options Menu Modal ─── */}
+      <Modal visible={showMenu} transparent animationType="fade" onRequestClose={() => setShowMenu(false)}>
+        <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={() => setShowMenu(false)}>
+          <View style={styles.modalMenuCard}>
+            <Text style={styles.modalMenuTitle}>Chat Options</Text>
+
+            <TouchableOpacity style={styles.menuItem} onPress={handleReportUser}>
+              <Text style={styles.menuItemIcon}>🚩</Text>
+              <Text style={styles.menuItemText}>Report Commuter</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.menuItem} onPress={handleBlockUser}>
+              <Text style={styles.menuItemIcon}>🚫</Text>
+              <Text style={[styles.menuItemText, { color: '#ef4444' }]}>Block Commuter</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.menuItem} onPress={handleEndConnection}>
+              <Text style={styles.menuItemIcon}>🛑</Text>
+              <Text style={[styles.menuItemText, { color: '#ef4444' }]}>End Metro Buddy Connection</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.cancelMenuItem} onPress={() => setShowMenu(false)}>
+              <Text style={styles.cancelMenuText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
       </Modal>
     </SafeAreaView>
   );
 }
 
-// ─── Styles ──────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f0ece3',
-  },
-  containerDesktop: {
-    backgroundColor: '#e8e4db',
-  },
+  container: { flex: 1, backgroundColor: BEIGE },
+
   // Header
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: TEAL,
-    paddingHorizontal: 12,
-    paddingVertical: 14,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.15,
-    shadowRadius: 6,
-    elevation: 4,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    backgroundColor: '#fff',
+    borderBottomWidth: 1,
+    borderBottomColor: '#e2e8f0',
   },
-  backButton: {
+  backBtn: {
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: 'rgba(255,255,255,0.15)',
+    backgroundColor: '#f1f5f9',
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 10,
   },
-  backIcon: {
-    color: '#fff',
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  headerInfo: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  avatarCircle: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 10,
-  },
-  avatarEmoji: {
-    fontSize: 20,
-  },
-  headerName: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '800',
-  },
-  headerStatus: {
-    color: 'rgba(255,255,255,0.7)',
-    fontSize: 11,
-    fontWeight: '600',
-    marginTop: 1,
-  },
-  simReplyButton: {
+  backBtnText: { fontSize: 20, fontWeight: '700', color: DARK },
+  headerProfile: { flex: 1, flexDirection: 'row', alignItems: 'center' },
+  avatarBox: {
     width: 38,
     height: 38,
     borderRadius: 19,
-    backgroundColor: 'rgba(255,255,255,0.15)',
+    backgroundColor: LIGHT_TEAL,
     justifyContent: 'center',
     alignItems: 'center',
+    marginRight: 10,
   },
-  simReplyText: {
-    fontSize: 18,
+  avatarEmoji: { fontSize: 20 },
+  headerTextCol: { flex: 1 },
+  headerName: { fontSize: 16, fontWeight: '800', color: DARK },
+  journeyHeaderBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 12,
+    backgroundColor: '#f0fdfa',
+    borderWidth: 1,
+    borderColor: '#ccfbf1',
+    marginRight: 6,
   },
-  // Chat area
-  chatArea: {
-    flex: 1,
+  journeyHeaderBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0369a1',
   },
-  messagesList: {
-    padding: 16,
-    paddingBottom: 8,
-    flexGrow: 1,
-    justifyContent: 'flex-end',
+  headerCallBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#f1f5f9',
+    marginRight: 6,
   },
-  // Bubbles
-  bubbleRow: {
-    flexDirection: 'row',
-    marginBottom: 8,
-    justifyContent: 'flex-start',
+  headerCallIcon: {
+    fontSize: 15,
   },
-  bubbleRowRight: {
-    justifyContent: 'flex-end',
-  },
+  menuBtn: { width: 36, height: 36, justifyContent: 'center', alignItems: 'center' },
+  menuBtnText: { fontSize: 22, fontWeight: '800', color: '#64748b' },
+
+  chatArea: { flex: 1 },
+  loadingBox: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  loadingText: { marginTop: 12, color: '#64748b', fontSize: 14, fontWeight: '600' },
+
+  messageList: { paddingHorizontal: 16, paddingVertical: 16, flexGrow: 1 },
+
+  // Bubble
+  bubbleWrapper: { marginBottom: 12, maxWidth: '82%' },
+  bubbleRight: { alignSelf: 'flex-end' },
+  bubbleLeft: { alignSelf: 'flex-start' },
+  senderHandle: { fontSize: 11, fontWeight: '700', color: '#94a3b8', marginBottom: 3, marginLeft: 4 },
+  bubble: { borderRadius: 18, paddingHorizontal: 14, paddingVertical: 10 },
   myBubble: {
     backgroundColor: TEAL,
-    borderRadius: 18,
     borderBottomRightRadius: 4,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    maxWidth: '75%',
     shadowColor: TEAL,
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
+    shadowOpacity: 0.15,
     shadowRadius: 4,
     elevation: 2,
   },
   theirBubble: {
     backgroundColor: '#fff',
-    borderRadius: 18,
     borderBottomLeftRadius: 4,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    maxWidth: '75%',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.08,
-    shadowRadius: 3,
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
     elevation: 1,
   },
-  myText: {
-    color: '#fff',
-    fontSize: 15,
-    lineHeight: 20,
-  },
-  theirText: {
-    color: '#1e293b',
-    fontSize: 15,
-    lineHeight: 20,
-  },
-  myTime: {
-    color: 'rgba(255,255,255,0.6)',
-    fontSize: 10,
-    marginTop: 4,
-    textAlign: 'right',
-  },
-  theirTime: {
-    color: '#94a3b8',
-    fontSize: 10,
-    marginTop: 4,
-  },
-  // Voice bubble
-  voiceBubble: {
+  messageText: { fontSize: 15, lineHeight: 21 },
+  myMessageText: { color: '#fff', fontWeight: '500' },
+  theirMessageText: { color: '#1e293b', fontWeight: '500' },
+  bubbleFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', marginTop: 4, gap: 4 },
+  timestamp: { fontSize: 10 },
+  myTimestamp: { color: 'rgba(255,255,255,0.7)' },
+  theirTimestamp: { color: '#94a3b8' },
+  statusCheck: { fontSize: 10, color: '#fff' },
+
+  retryBtn: { marginTop: 4, alignSelf: 'flex-end' },
+  retryText: { fontSize: 11, color: '#ef4444', fontWeight: '700' },
+
+  // Typing
+  typingRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingBottom: 6, gap: 6 },
+  typingDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: TEAL },
+  typingText: { fontSize: 12, color: '#64748b', fontStyle: 'italic' },
+
+  // Empty State
+  emptyContainer: { alignItems: 'center', justifyContent: 'center', paddingVertical: 40, paddingHorizontal: 20 },
+  emptyIconCircle: { width: 70, height: 70, borderRadius: 35, backgroundColor: LIGHT_TEAL, justifyContent: 'center', alignItems: 'center', marginBottom: 16 },
+  emptyIcon: { fontSize: 32 },
+  emptyTitle: { fontSize: 20, fontWeight: '900', color: DARK, marginBottom: 6 },
+  emptySubtitle: { fontSize: 13, color: '#64748b', textAlign: 'center', lineHeight: 18, marginBottom: 24, paddingHorizontal: 20 },
+  suggestionsContainer: { width: '100%', gap: 8 },
+  suggestionsLabel: { fontSize: 10, fontWeight: '800', color: '#94a3b8', letterSpacing: 0.8, marginBottom: 4, textAlign: 'center' },
+  suggestionChip: { backgroundColor: '#fff', borderRadius: 14, paddingVertical: 12, paddingHorizontal: 16, borderWidth: 1, borderColor: '#e2e8f0', alignItems: 'center' },
+  suggestionText: { fontSize: 13, fontWeight: '700', color: TEAL },
+
+  // Composer
+  composerBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    minWidth: 180,
-  },
-  playButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 8,
-  },
-  playIcon: {
-    fontSize: 14,
-  },
-  voiceWaveContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flex: 1,
-    gap: 2,
-  },
-  voiceBar: {
-    width: 3,
-    borderRadius: 2,
-  },
-  // Media bubble
-  mediaBubble: {
-    overflow: 'hidden',
-    paddingHorizontal: 0,
-    paddingVertical: 0,
-  },
-  mediaImage: {
-    width: 200,
-    height: 150,
-    borderTopLeftRadius: 18,
-    borderTopRightRadius: 18,
-  },
-  // View-once bubble
-  viewOnceBubble: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: 1.5,
-    borderStyle: 'dashed',
-    borderColor: 'rgba(0,128,128,0.4)',
-  },
-  viewOnceIcon: {
-    fontSize: 18,
-    marginRight: 8,
-  },
-  openedText: {
-    fontStyle: 'italic',
-    opacity: 0.5,
-  },
-  // Empty state
-  emptyChat: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: 80,
-  },
-  emptyChatEmoji: {
-    fontSize: 56,
-    marginBottom: 16,
-  },
-  emptyChatText: {
-    fontSize: 17,
-    fontWeight: '700',
-    color: TEAL,
-    textAlign: 'center',
-  },
-  emptyChatSub: {
-    fontSize: 13,
-    color: '#94a3b8',
-    marginTop: 6,
-    textAlign: 'center',
-    paddingHorizontal: 40,
-  },
-  // Input bar
-  inputBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     backgroundColor: '#fff',
     borderTopWidth: 1,
     borderTopColor: '#e2e8f0',
+    gap: 8,
   },
-  attachButton: {
+  plusBtn: {
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: TEAL,
+    backgroundColor: '#f1f5f9',
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 8,
   },
-  attachButtonIcon: {
-    color: '#fff',
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  textInput: {
+  plusBtnText: { fontSize: 20, color: TEAL, fontWeight: '700' },
+  input: {
     flex: 1,
-    height: 40,
-    backgroundColor: '#f1f5f9',
+    minHeight: 40,
+    maxHeight: 100,
+    backgroundColor: '#f8fafc',
     borderRadius: 20,
     paddingHorizontal: 16,
+    paddingVertical: 8,
     fontSize: 14,
-    color: '#1e293b',
-  },
-  sendButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: TEAL,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginLeft: 8,
-  },
-  sendIcon: {
-    fontSize: 16,
-  },
-  micButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: '#f1f5f9',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginLeft: 8,
-  },
-  micIcon: {
-    fontSize: 18,
-  },
-  // Attachment drawer
-  attachDrawer: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    backgroundColor: '#fff',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderTopWidth: 1,
-    borderTopColor: '#e2e8f0',
-    gap: 12,
-  },
-  attachOption: {
-    minWidth: 70,
-    flex: 1,
-    alignItems: 'center',
-    paddingVertical: 12,
-    backgroundColor: '#f8fafc',
-    borderRadius: 12,
+    color: DARK,
     borderWidth: 1,
     borderColor: '#e2e8f0',
   },
-  attachIcon: {
-    fontSize: 24,
-    marginBottom: 4,
-  },
-  attachLabel: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: '#475569',
-    textAlign: 'center',
-  },
-  // Recording overlay
-  recordingOverlay: {
-    backgroundColor: '#dc2626',
-    flexDirection: 'row',
-    alignItems: 'center',
+  sendBtn: {
+    backgroundColor: TEAL,
+    paddingVertical: 10,
     paddingHorizontal: 16,
-    paddingVertical: 14,
-  },
-  waveformRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flex: 1,
-    gap: 3,
-  },
-  waveBar: {
-    width: 3,
-    borderRadius: 2,
-    backgroundColor: 'rgba(255,255,255,0.8)',
-  },
-  recordingTimer: {
-    color: '#fff',
-    fontSize: 15,
-    fontWeight: '700',
-    marginHorizontal: 12,
-  },
-  stopRecordButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
     borderRadius: 20,
-  },
-  stopRecordIcon: {
-    fontSize: 14,
-    marginRight: 4,
-  },
-  stopRecordText: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 13,
-  },
-  // View-Once modal
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.92)',
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 24,
   },
-  modalContent: {
+  sendBtnDisabled: { backgroundColor: '#cbd5e1' },
+  sendBtnText: { color: '#fff', fontWeight: '800', fontSize: 14 },
+  micBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: '#f0fdfa',
+    borderWidth: 1,
+    borderColor: '#ccfbf1',
+    justifyContent: 'center',
     alignItems: 'center',
-    width: '100%',
   },
-  modalLabel: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '700',
-    marginBottom: 16,
+  micBtnIcon: { fontSize: 20 },
+
+  endedBanner: { backgroundColor: '#fef2f2', padding: 14, borderTopWidth: 1, borderTopColor: '#fee2e2', alignItems: 'center' },
+  endedBannerText: { fontSize: 13, color: '#dc2626', fontWeight: '700', textAlign: 'center' },
+
+  // Attachment Modal
+  attachCard: {
+    backgroundColor: '#fff',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 20,
+    gap: 16,
   },
-  modalImage: {
-    width: 360,
-    height: 360,
-    maxWidth: '90%',
-    borderRadius: 12,
-    marginBottom: 20,
-  },
-  modalWarning: {
-    color: 'rgba(255,255,255,0.6)',
-    fontSize: 13,
-    textAlign: 'center',
-    marginBottom: 20,
-    fontStyle: 'italic',
-  },
-  modalCloseButton: {
-    backgroundColor: '#dc2626',
-    paddingHorizontal: 28,
-    paddingVertical: 14,
-    borderRadius: 12,
-  },
-  modalCloseText: {
-    color: '#fff',
-    fontWeight: '700',
+  attachTitle: {
     fontSize: 15,
+    fontWeight: '800',
+    color: DARK,
+    textAlign: 'center',
   },
+  attachOptionsGrid: {
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+  },
+  attachOption: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  attachIconCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  attachEmoji: { fontSize: 26 },
+  attachLabel: { fontSize: 12, fontWeight: '700', color: DARK },
+
+  // Safety Modal
+  modalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end', padding: 16 },
+  modalMenuCard: { backgroundColor: '#fff', borderRadius: 20, padding: 16, gap: 10 },
+  modalMenuTitle: { fontSize: 14, fontWeight: '800', color: '#64748b', letterSpacing: 0.5, textTransform: 'uppercase', marginBottom: 6 },
+  menuItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, gap: 12 },
+  menuItemIcon: { fontSize: 20 },
+  menuItemText: { fontSize: 16, fontWeight: '700', color: DARK },
+  cancelMenuItem: { marginTop: 8, paddingVertical: 12, alignItems: 'center', backgroundColor: '#f1f5f9', borderRadius: 12 },
+  cancelMenuText: { fontSize: 15, fontWeight: '800', color: '#64748b' },
 });
